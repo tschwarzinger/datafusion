@@ -65,6 +65,240 @@ pub trait ExprSchemable {
     -> Result<(DataType, bool)>;
 }
 
+impl Expr {
+    /// Computes the field of this expression, with an unspecified name.
+    ///
+    /// [`ExprSchemable::to_field`] names only the outermost field, so this does not
+    /// format the name of every subexpression.
+    fn unnamed_field(&self, schema: &dyn ExprSchema) -> Result<FieldRef> {
+        match self {
+            Expr::Alias(Alias {
+                expr,
+                name: _,
+                metadata,
+                ..
+            }) => {
+                let field = expr.unnamed_field(schema)?;
+                let mut combined_metadata = FieldMetadata::from(field.metadata());
+                if let Some(metadata) = metadata {
+                    combined_metadata.extend(metadata.clone());
+                }
+
+                Ok(field.with_field_metadata(&combined_metadata))
+            }
+            Expr::Negative(expr) => expr.unnamed_field(schema),
+            Expr::Column(c) => schema.field_from_column(c).map(Arc::clone),
+            Expr::OuterReferenceColumn(field, _) => Ok(Arc::clone(field)),
+            Expr::ScalarVariable(field, _) => Ok(Arc::clone(field)),
+            Expr::Literal(l, metadata) => Ok(Arc::new(
+                Field::new("", l.data_type(), l.is_null())
+                    .with_field_metadata_opt(metadata.as_ref()),
+            )),
+            Expr::IsNull(_)
+            | Expr::IsNotNull(_)
+            | Expr::IsTrue(_)
+            | Expr::IsFalse(_)
+            | Expr::IsUnknown(_)
+            | Expr::IsNotTrue(_)
+            | Expr::IsNotFalse(_)
+            | Expr::IsNotUnknown(_)
+            | Expr::Exists { .. } => {
+                Ok(Arc::new(Field::new("", DataType::Boolean, false)))
+            }
+            Expr::ScalarSubquery(subquery) => {
+                let field = subquery.subquery.schema().field(0);
+                Ok(Arc::new(
+                    field
+                        .as_ref()
+                        .clone()
+                        .with_nullable(scalar_subquery_nullable(subquery)),
+                ))
+            }
+            Expr::BinaryExpr(BinaryExpr { left, right, op }) => {
+                let (left_field, right_field) =
+                    (left.unnamed_field(schema)?, right.unnamed_field(schema)?);
+
+                let (lhs_type, lhs_nullable) =
+                    (left_field.data_type(), left_field.is_nullable());
+                let (rhs_type, rhs_nullable) =
+                    (right_field.data_type(), right_field.is_nullable());
+                let mut coercer = BinaryTypeCoercer::new(lhs_type, op, rhs_type);
+                coercer.set_lhs_spans(left.spans().cloned().unwrap_or_default());
+                coercer.set_rhs_spans(right.spans().cloned().unwrap_or_default());
+                let nullable = match op {
+                    Operator::IsDistinctFrom | Operator::IsNotDistinctFrom => false,
+                    _ => lhs_nullable || rhs_nullable,
+                };
+                Ok(Arc::new(Field::new(
+                    "",
+                    coercer.get_result_type()?,
+                    nullable,
+                )))
+            }
+            Expr::WindowFunction(window_function) => {
+                let WindowFunction {
+                    fun,
+                    params: WindowFunctionParams { args, .. },
+                } = window_function.as_ref();
+
+                let fields = args
+                    .iter()
+                    .map(|e| e.unnamed_field(schema))
+                    .collect::<Result<Vec<_>>>()?;
+                match fun {
+                    WindowFunctionDefinition::AggregateUDF(udaf) => {
+                        let new_fields =
+                            verify_function_arguments(udaf.as_ref(), &fields)?;
+                        let return_field = udaf.return_field(&new_fields)?;
+                        Ok(return_field)
+                    }
+                    WindowFunctionDefinition::WindowUDF(udwf) => {
+                        let new_fields =
+                            verify_function_arguments(udwf.as_ref(), &fields)?;
+                        let return_field = udwf.field(WindowUDFFieldArgs::new(
+                            &new_fields,
+                            &self.schema_name().to_string(),
+                        ))?;
+                        Ok(return_field)
+                    }
+                }
+            }
+            Expr::AggregateFunction(AggregateFunction {
+                func,
+                params: AggregateFunctionParams { args, .. },
+            }) => {
+                let fields = args
+                    .iter()
+                    .map(|e| e.unnamed_field(schema))
+                    .collect::<Result<Vec<_>>>()?;
+                let new_fields = verify_function_arguments(func.as_ref(), &fields)?;
+                func.return_field(&new_fields)
+            }
+            Expr::ScalarFunction(ScalarFunction { func, args }) => {
+                let fields = args
+                    .iter()
+                    .map(|e| e.unnamed_field(schema))
+                    .collect::<Result<Vec<_>>>()?;
+                let new_fields = verify_function_arguments(func.as_ref(), &fields)?;
+
+                let arguments = scalar_arguments_for_fields(args, &new_fields);
+                let argument_refs =
+                    arguments.iter().map(Option::as_ref).collect::<Vec<_>>();
+                let args = ReturnFieldArgs {
+                    arg_fields: &new_fields,
+                    scalar_arguments: &argument_refs,
+                };
+
+                func.return_field_from_args(args)
+            }
+            // _ => Ok((self.get_type(schema)?, self.nullable(schema)?)),
+            Expr::Cast(Cast { expr, field }) => expr
+                .unnamed_field(schema)
+                .map(|src| cast_output_field(&src, field, false)),
+            Expr::Placeholder(Placeholder {
+                id: _,
+                field: Some(field),
+            }) => Ok(Arc::clone(field)),
+            Expr::TryCast(TryCast { expr, field }) => expr
+                .unnamed_field(schema)
+                .map(|src| cast_output_field(&src, field, true)),
+            Expr::LambdaVariable(LambdaVariable {
+                field: Some(field), ..
+            }) => Ok(Arc::clone(field)),
+            Expr::Unnest(Unnest { expr, .. }) => {
+                let nullable = self.nullable(schema)?;
+                match expr.get_type(schema)? {
+                    DataType::List(field)
+                    | DataType::LargeList(field)
+                    | DataType::FixedSizeList(field, _)
+                    | DataType::ListView(field)
+                    | DataType::LargeListView(field) => {
+                        Ok(Arc::new(field.as_ref().clone().with_nullable(nullable)))
+                    }
+                    _ => Ok(Arc::new(Field::new("", self.get_type(schema)?, nullable))),
+                }
+            }
+            Expr::Case(case) => {
+                let fields = case
+                    .when_then_expr
+                    .iter()
+                    .map(|(_, then)| then)
+                    .chain(case.else_expr.iter())
+                    .map(|expr| expr.unnamed_field(schema))
+                    .collect::<Result<Vec<_>>>()?;
+                let metadata =
+                    coerced_fields_metadata(fields.iter().map(|f| f.as_ref()))?;
+                // The type and nullability come from `fields`, as `get_type` and
+                // `nullable` compute them from the branches. Walking the branches again
+                // would multiply with the depth of nested CASE and function calls.
+                let (then_fields, else_field) =
+                    fields.split_at(case.when_then_expr.len());
+                let data_type = case_result_type(
+                    then_fields.iter().map(|f| f.data_type().clone()).collect(),
+                    else_field.first().map(|f| f.data_type().clone()),
+                );
+                Ok(Arc::new(metadata.add_to_field(Field::new(
+                    "",
+                    data_type,
+                    case_nullable(case, schema, |i| Ok(fields[i].is_nullable()))?,
+                ))))
+            }
+            Expr::Like(_)
+            | Expr::SimilarTo(_)
+            | Expr::Not(_)
+            | Expr::Between(_)
+            | Expr::InList(_)
+            | Expr::InSubquery(_)
+            | Expr::SetComparison(_)
+            | Expr::GroupingSet(_)
+            | Expr::Placeholder(_)
+            | Expr::Lambda(_)
+            | Expr::LambdaVariable(_) => Ok(Arc::new(Field::new(
+                "",
+                self.get_type(schema)?,
+                self.nullable(schema)?,
+            ))),
+            Expr::HigherOrderFunction(func) => {
+                let arg_fields = func
+                    .args
+                    .iter()
+                    .map(|arg| match arg {
+                        Expr::Lambda(Lambda { params: _, body }) => {
+                            // use the name of the lambda instead of just the body to help with debugging
+                            Ok(ValueOrLambda::Lambda(
+                                body.unnamed_field(schema)?
+                                    .renamed(&arg.qualified_name().1),
+                            ))
+                        }
+                        _ => Ok(ValueOrLambda::Value(arg.unnamed_field(schema)?)),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+
+                let new_fields = value_fields_with_higher_order_udf_and_lambdas(
+                    &arg_fields,
+                    func.func.as_ref(),
+                )?;
+
+                let arguments = func
+                    .args
+                    .iter()
+                    .map(|e| match e {
+                        Expr::Literal(sv, _) => Some(sv),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+
+                let args = HigherOrderReturnFieldArgs {
+                    arg_fields: &new_fields,
+                    scalar_arguments: &arguments,
+                };
+
+                func.func.return_field_from_args(args)
+            }
+        }
+    }
+}
+
 /// Derives the output field for a cast expression from the source and target fields.
 ///
 /// Metadata handling:
@@ -221,7 +455,7 @@ impl ExprSchemable for Expr {
             Expr::ScalarFunction(_)
             | Expr::WindowFunction(_)
             | Expr::AggregateFunction(_) => {
-                Ok(self.to_field(schema)?.1.data_type().clone())
+                Ok(self.unnamed_field(schema)?.data_type().clone())
             }
             Expr::Not(_)
             | Expr::IsNull(_)
@@ -261,7 +495,7 @@ impl ExprSchemable for Expr {
                 Ok(DataType::Null)
             }
             Expr::HigherOrderFunction(_func) => {
-                Ok(self.to_field(schema)?.1.data_type().clone())
+                Ok(self.unnamed_field(schema)?.data_type().clone())
             }
             Expr::Lambda(_lambda) => Ok(DataType::Null),
             Expr::LambdaVariable(LambdaVariable { field, .. }) => match field {
@@ -334,7 +568,9 @@ impl ExprSchemable for Expr {
             Expr::Cast(Cast { expr, .. }) => expr.nullable(input_schema),
             Expr::ScalarFunction(_)
             | Expr::AggregateFunction(_)
-            | Expr::WindowFunction(_) => Ok(self.to_field(input_schema)?.1.is_nullable()),
+            | Expr::WindowFunction(_) => {
+                Ok(self.unnamed_field(input_schema)?.is_nullable())
+            }
             Expr::ScalarVariable(field, _) => Ok(field.is_nullable()),
             Expr::TryCast { .. } | Expr::Unnest(_) | Expr::Placeholder(_) => Ok(true),
             Expr::IsNull(_)
@@ -387,7 +623,7 @@ impl ExprSchemable for Expr {
                 Ok(true)
             }
             Expr::HigherOrderFunction(_func) => {
-                Ok(self.to_field(input_schema)?.1.is_nullable())
+                Ok(self.unnamed_field(input_schema)?.is_nullable())
             }
             Expr::Lambda(_lambda) => Ok(true),
             Expr::LambdaVariable(LambdaVariable { field, .. }) => match field {
@@ -400,8 +636,8 @@ impl ExprSchemable for Expr {
     }
 
     fn metadata(&self, schema: &dyn ExprSchema) -> Result<FieldMetadata> {
-        self.to_field(schema)
-            .map(|(_, field)| FieldMetadata::from(field.metadata()))
+        self.unnamed_field(schema)
+            .map(|field| FieldMetadata::from(field.metadata()))
     }
 
     /// Returns the datatype and nullability of the expression based on [ExprSchema].
@@ -418,7 +654,7 @@ impl ExprSchemable for Expr {
         &self,
         schema: &dyn ExprSchema,
     ) -> Result<(DataType, bool)> {
-        let field = self.to_field(schema)?.1;
+        let field = self.unnamed_field(schema)?;
 
         Ok((field.data_type().clone(), field.is_nullable()))
     }
@@ -482,244 +718,8 @@ impl ExprSchemable for Expr {
         schema: &dyn ExprSchema,
     ) -> Result<(Option<TableReference>, Arc<Field>)> {
         let (relation, schema_name) = self.qualified_name();
-        let field = match self {
-            Expr::Alias(Alias {
-                expr,
-                name: _,
-                metadata,
-                ..
-            }) => {
-                let field = expr.to_field(schema)?.1;
-                let mut combined_metadata = FieldMetadata::from(field.metadata());
-                if let Some(metadata) = metadata {
-                    combined_metadata.extend(metadata.clone());
-                }
-
-                Ok(field.with_field_metadata(&combined_metadata))
-            }
-            Expr::Negative(expr) => expr.to_field(schema).map(|(_, f)| f),
-            Expr::Column(c) => schema.field_from_column(c).map(Arc::clone),
-            Expr::OuterReferenceColumn(field, _) => {
-                Ok(Arc::clone(field).renamed(&schema_name))
-            }
-            Expr::ScalarVariable(field, _) => Ok(Arc::clone(field).renamed(&schema_name)),
-            Expr::Literal(l, metadata) => Ok(Arc::new(
-                Field::new(&schema_name, l.data_type(), l.is_null())
-                    .with_field_metadata_opt(metadata.as_ref()),
-            )),
-            Expr::IsNull(_)
-            | Expr::IsNotNull(_)
-            | Expr::IsTrue(_)
-            | Expr::IsFalse(_)
-            | Expr::IsUnknown(_)
-            | Expr::IsNotTrue(_)
-            | Expr::IsNotFalse(_)
-            | Expr::IsNotUnknown(_)
-            | Expr::Exists { .. } => {
-                Ok(Arc::new(Field::new(&schema_name, DataType::Boolean, false)))
-            }
-            Expr::ScalarSubquery(subquery) => {
-                let field = subquery.subquery.schema().field(0);
-                Ok(Arc::new(
-                    field
-                        .as_ref()
-                        .clone()
-                        .with_nullable(scalar_subquery_nullable(subquery)),
-                ))
-            }
-            Expr::BinaryExpr(BinaryExpr { left, right, op }) => {
-                let (left_field, right_field) =
-                    (left.to_field(schema)?.1, right.to_field(schema)?.1);
-
-                let (lhs_type, lhs_nullable) =
-                    (left_field.data_type(), left_field.is_nullable());
-                let (rhs_type, rhs_nullable) =
-                    (right_field.data_type(), right_field.is_nullable());
-                let mut coercer = BinaryTypeCoercer::new(lhs_type, op, rhs_type);
-                coercer.set_lhs_spans(left.spans().cloned().unwrap_or_default());
-                coercer.set_rhs_spans(right.spans().cloned().unwrap_or_default());
-                let nullable = match op {
-                    Operator::IsDistinctFrom | Operator::IsNotDistinctFrom => false,
-                    _ => lhs_nullable || rhs_nullable,
-                };
-                Ok(Arc::new(Field::new(
-                    &schema_name,
-                    coercer.get_result_type()?,
-                    nullable,
-                )))
-            }
-            Expr::WindowFunction(window_function) => {
-                let WindowFunction {
-                    fun,
-                    params: WindowFunctionParams { args, .. },
-                } = window_function.as_ref();
-
-                let fields = args
-                    .iter()
-                    .map(|e| e.to_field(schema).map(|(_, f)| f))
-                    .collect::<Result<Vec<_>>>()?;
-                match fun {
-                    WindowFunctionDefinition::AggregateUDF(udaf) => {
-                        let new_fields =
-                            verify_function_arguments(udaf.as_ref(), &fields)?;
-                        let return_field = udaf.return_field(&new_fields)?;
-                        Ok(return_field)
-                    }
-                    WindowFunctionDefinition::WindowUDF(udwf) => {
-                        let new_fields =
-                            verify_function_arguments(udwf.as_ref(), &fields)?;
-                        let return_field = udwf
-                            .field(WindowUDFFieldArgs::new(&new_fields, &schema_name))?;
-                        Ok(return_field)
-                    }
-                }
-            }
-            Expr::AggregateFunction(AggregateFunction {
-                func,
-                params: AggregateFunctionParams { args, .. },
-            }) => {
-                let fields = args
-                    .iter()
-                    .map(|e| e.to_field(schema).map(|(_, f)| f))
-                    .collect::<Result<Vec<_>>>()?;
-                let new_fields = verify_function_arguments(func.as_ref(), &fields)?;
-                func.return_field(&new_fields)
-            }
-            Expr::ScalarFunction(ScalarFunction { func, args }) => {
-                let fields = args
-                    .iter()
-                    .map(|e| e.to_field(schema).map(|(_, f)| f))
-                    .collect::<Result<Vec<_>>>()?;
-                let new_fields = verify_function_arguments(func.as_ref(), &fields)?;
-
-                let arguments = scalar_arguments_for_fields(args, &new_fields);
-                let argument_refs =
-                    arguments.iter().map(Option::as_ref).collect::<Vec<_>>();
-                let args = ReturnFieldArgs {
-                    arg_fields: &new_fields,
-                    scalar_arguments: &argument_refs,
-                };
-
-                func.return_field_from_args(args)
-            }
-            // _ => Ok((self.get_type(schema)?, self.nullable(schema)?)),
-            Expr::Cast(Cast { expr, field }) => expr
-                .to_field(schema)
-                .map(|(_table_ref, src)| cast_output_field(&src, field, false)),
-            Expr::Placeholder(Placeholder {
-                id: _,
-                field: Some(field),
-            }) => Ok(Arc::clone(field).renamed(&schema_name)),
-            Expr::TryCast(TryCast { expr, field }) => expr
-                .to_field(schema)
-                .map(|(_table_ref, src)| cast_output_field(&src, field, true)),
-            Expr::LambdaVariable(LambdaVariable {
-                field: Some(field), ..
-            }) => Ok(Arc::clone(field).renamed(&schema_name)),
-            Expr::Unnest(Unnest { expr, .. }) => {
-                let nullable = self.nullable(schema)?;
-                match expr.get_type(schema)? {
-                    DataType::List(field)
-                    | DataType::LargeList(field)
-                    | DataType::FixedSizeList(field, _)
-                    | DataType::ListView(field)
-                    | DataType::LargeListView(field) => Ok(Arc::new(
-                        field
-                            .as_ref()
-                            .clone()
-                            .with_name(&schema_name)
-                            .with_nullable(nullable),
-                    )),
-                    _ => Ok(Arc::new(Field::new(
-                        &schema_name,
-                        self.get_type(schema)?,
-                        nullable,
-                    ))),
-                }
-            }
-            Expr::Case(case) => {
-                let fields = case
-                    .when_then_expr
-                    .iter()
-                    .map(|(_, then)| then)
-                    .chain(case.else_expr.iter())
-                    .map(|expr| expr.to_field(schema).map(|(_, field)| field))
-                    .collect::<Result<Vec<_>>>()?;
-                let metadata =
-                    coerced_fields_metadata(fields.iter().map(|f| f.as_ref()))?;
-                // The type and nullability come from `fields`, as `get_type` and
-                // `nullable` compute them from the branches. Walking the branches again
-                // would multiply with the depth of nested CASE and function calls.
-                let (then_fields, else_field) =
-                    fields.split_at(case.when_then_expr.len());
-                let data_type = case_result_type(
-                    then_fields.iter().map(|f| f.data_type().clone()).collect(),
-                    else_field.first().map(|f| f.data_type().clone()),
-                );
-                Ok(Arc::new(metadata.add_to_field(Field::new(
-                    &schema_name,
-                    data_type,
-                    case_nullable(case, schema, |i| Ok(fields[i].is_nullable()))?,
-                ))))
-            }
-            Expr::Like(_)
-            | Expr::SimilarTo(_)
-            | Expr::Not(_)
-            | Expr::Between(_)
-            | Expr::InList(_)
-            | Expr::InSubquery(_)
-            | Expr::SetComparison(_)
-            | Expr::GroupingSet(_)
-            | Expr::Placeholder(_)
-            | Expr::Lambda(_)
-            | Expr::LambdaVariable(_) => Ok(Arc::new(Field::new(
-                &schema_name,
-                self.get_type(schema)?,
-                self.nullable(schema)?,
-            ))),
-            Expr::HigherOrderFunction(func) => {
-                let arg_fields = func
-                    .args
-                    .iter()
-                    .map(|arg| match arg {
-                        Expr::Lambda(Lambda { params: _, body }) => {
-                            // use the name of the lambda instead of just the body to help with debugging
-                            Ok(ValueOrLambda::Lambda(
-                                body.to_field(schema)?.1.renamed(&arg.qualified_name().1),
-                            ))
-                        }
-                        _ => Ok(ValueOrLambda::Value(arg.to_field(schema)?.1)),
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-
-                let new_fields = value_fields_with_higher_order_udf_and_lambdas(
-                    &arg_fields,
-                    func.func.as_ref(),
-                )?;
-
-                let arguments = func
-                    .args
-                    .iter()
-                    .map(|e| match e {
-                        Expr::Literal(sv, _) => Some(sv),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
-
-                let args = HigherOrderReturnFieldArgs {
-                    arg_fields: &new_fields,
-                    scalar_arguments: &arguments,
-                };
-
-                func.func.return_field_from_args(args)
-            }
-        }?;
-
-        Ok((
-            relation,
-            // todo avoid this rename / use the name above
-            field.renamed(&schema_name),
-        ))
+        let field = self.unnamed_field(schema)?;
+        Ok((relation, field.renamed(&schema_name)))
     }
 
     /// Wraps this expression in a cast to a target [arrow::datatypes::DataType].
