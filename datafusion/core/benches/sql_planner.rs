@@ -8,14 +8,20 @@ use arrow::array::PrimitiveArray;
 use arrow::array::{ArrayRef, RecordBatch};
 use arrow::datatypes::ArrowNativeTypeOp;
 use arrow::datatypes::ArrowPrimitiveType;
-use arrow::datatypes::{DataType, Field, Fields, Schema};
+use arrow::datatypes::{
+    DataType, Field, FieldRef, Fields, Schema, UnionFields, UnionMode,
+};
 use criterion::Bencher;
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use datafusion::datasource::MemTable;
 use datafusion::execution::context::SessionContext;
-use datafusion_common::{ScalarValue, config::Dialect};
-use datafusion_expr::col;
+use datafusion_common::{Result, ScalarValue, config::Dialect, internal_err};
+use datafusion_expr::{
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    Signature, Volatility, col,
+};
 use rand_distr::num_traits::NumCast;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::hint::black_box;
 use std::path::PathBuf;
@@ -357,6 +363,156 @@ fn wide_projection_stack_query(
     format!("SELECT {} FROM {query}", columns.join(", "))
 }
 
+/// The Arrow type of a [GeoArrow] `geoarrow.geometry` column with separated
+/// coordinates: a dense union with one child per geometry type and dimension.
+///
+/// [GeoArrow]: https://geoarrow.org/format.html
+fn geoarrow_geometry_type() -> DataType {
+    fn list(name: &str, item: &DataType) -> DataType {
+        DataType::List(Arc::new(Field::new(name, item.clone(), false)))
+    }
+
+    let mut geometries = vec![];
+    for (dimension, suffix, ordinates) in [
+        (0, "", vec!["x", "y"]),
+        (1, " Z", vec!["x", "y", "z"]),
+        (2, " M", vec!["x", "y", "m"]),
+        (3, " ZM", vec!["x", "y", "z", "m"]),
+    ] {
+        let point = DataType::Struct(
+            ordinates
+                .into_iter()
+                .map(|name| Field::new(name, DataType::Float64, false))
+                .collect(),
+        );
+        let line_string = list("vertices", &point);
+        let polygon = list("rings", &line_string);
+        let multi_point = list("points", &point);
+        let multi_line_string = list("linestrings", &line_string);
+        let multi_polygon = list("polygons", &polygon);
+
+        let child = |geometry_type: i8, name: &str, data_type: DataType| {
+            let field = Field::new(format!("{name}{suffix}"), data_type, true);
+            (dimension * 10 + geometry_type, Arc::new(field))
+        };
+        let single_geometries = [
+            child(1, "Point", point),
+            child(2, "LineString", line_string),
+            child(3, "Polygon", polygon),
+            child(4, "MultiPoint", multi_point),
+            child(5, "MultiLineString", multi_line_string),
+            child(6, "MultiPolygon", multi_polygon),
+        ];
+        let collection_item = DataType::Union(
+            single_geometries.iter().cloned().collect(),
+            UnionMode::Dense,
+        );
+        geometries.extend(single_geometries);
+        geometries.push(child(
+            7,
+            "GeometryCollection",
+            list("geometries", &collection_item),
+        ));
+    }
+    DataType::Union(
+        geometries.into_iter().collect::<UnionFields>(),
+        UnionMode::Dense,
+    )
+}
+
+/// A planning-only stand-in for the `ST_*` functions of a geospatial extension.
+///
+/// Built-in expressions cannot process geometries, so such an extension has to
+/// express every operation on them as a UDF.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct GeometryUdf {
+    name: &'static str,
+    signature: Signature,
+    /// `None` if the function returns a geometry of the same type as its first argument.
+    scalar_return_type: Option<DataType>,
+}
+
+impl GeometryUdf {
+    fn new(
+        name: &'static str,
+        arg_count: usize,
+        scalar_return_type: Option<DataType>,
+    ) -> Self {
+        Self {
+            name,
+            signature: Signature::any(arg_count, Volatility::Immutable),
+            scalar_return_type,
+        }
+    }
+}
+
+impl ScalarUDFImpl for GeometryUdf {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("return_field_from_args should be called instead")
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let field = match &self.scalar_return_type {
+            Some(data_type) => Field::new(self.name, data_type.clone(), true),
+            // Keep the metadata, which holds the extension type.
+            None => args.arg_fields[0].as_ref().clone().with_name(self.name),
+        };
+        Ok(Arc::new(field))
+    }
+
+    fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        internal_err!("{} only supports planning", self.name)
+    }
+}
+
+/// Create a context with two tables that have a geometry column and the functions
+/// to process them.
+fn create_geometry_context() -> SessionContext {
+    let ctx = SessionContext::new();
+
+    let geometry = Field::new("geom", geoarrow_geometry_type(), true).with_metadata(
+        HashMap::from([
+            (
+                "ARROW:extension:name".to_string(),
+                "geoarrow.geometry".to_string(),
+            ),
+            (
+                "ARROW:extension:metadata".to_string(),
+                r#"{"crs":"EPSG:4326","crs_type":"authority_code"}"#.to_string(),
+            ),
+        ]),
+    );
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        geometry,
+    ]));
+    for table in ["parcels", "buildings"] {
+        let provider = MemTable::try_new(Arc::clone(&schema), vec![vec![]]).unwrap();
+        ctx.register_table(table, Arc::new(provider)).unwrap();
+    }
+
+    for udf in [
+        GeometryUdf::new("st_transform", 2, None),
+        GeometryUdf::new("st_buffer", 2, None),
+        GeometryUdf::new("st_simplify", 2, None),
+        GeometryUdf::new("st_intersection", 2, None),
+        GeometryUdf::new("st_centroid", 1, None),
+        GeometryUdf::new("st_area", 1, Some(DataType::Float64)),
+        GeometryUdf::new("st_intersects", 2, Some(DataType::Boolean)),
+    ] {
+        ctx.register_udf(ScalarUDF::from(udf));
+    }
+    ctx
+}
+
 fn criterion_benchmark(c: &mut Criterion) {
     // CI uses the small checked-in fixture; performance runs use the full dataset.
     let clickbench_data_path =
@@ -565,6 +721,31 @@ fn criterion_benchmark(c: &mut Criterion) {
     });
     c.bench_function("physical_plan_struct_join_agg_sort", |b| {
         b.iter(|| physical_plan(&ctx, &rt, struct_agg_sort_query))
+    });
+
+    // -- Extension type benchmarks --
+    // Every expression on the geometries is a UDF, most of which return the large type.
+    let geometry_ctx = create_geometry_context();
+    let geometry_query = "SELECT \
+         p.id, \
+         b.id, \
+         st_centroid(b.geom) AS center, \
+         st_area(st_intersection(p.geom, b.geom)) AS overlap \
+     FROM ( \
+         SELECT id, st_buffer(st_transform(geom, 'EPSG:3857'), 10.0) AS geom \
+         FROM parcels \
+     ) AS p \
+     JOIN ( \
+         SELECT id, st_simplify(st_transform(geom, 'EPSG:3857'), 1.0) AS geom \
+         FROM buildings \
+     ) AS b ON st_intersects(p.geom, b.geom) \
+     WHERE st_area(b.geom) > 100.0 \
+     ORDER BY overlap DESC";
+    c.bench_function("logical_plan_geometry_udfs", |b| {
+        b.iter(|| logical_plan(&geometry_ctx, &rt, geometry_query))
+    });
+    c.bench_function("physical_plan_geometry_udfs", |b| {
+        b.iter(|| physical_plan(&geometry_ctx, &rt, geometry_query))
     });
 
     // -- Sorted Queries --
