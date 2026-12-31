@@ -219,13 +219,12 @@ impl Hash for ScalarFunctionExpr {
             fun,
             name,
             args,
-            return_field,
+            return_field: _, // expensive to hash, and usually implied by `fun` and `args`
             config_options: _, // expensive to hash, and often equal
         } = self;
         fun.hash(state);
         name.hash(state);
         args.hash(state);
-        return_field.hash(state);
     }
 }
 
@@ -383,6 +382,7 @@ mod tests {
     use datafusion_expr::sort_properties::SortProperties;
     use datafusion_expr::{ScalarUDFImpl, Signature};
     use datafusion_physical_expr_common::physical_expr::is_volatile;
+    use std::hash::{BuildHasher, RandomState};
 
     /// Test UDF with configurable volatility and return type, using default bounds.
     #[derive(Debug, PartialEq, Eq, Hash)]
@@ -792,6 +792,16 @@ mod tests {
                 .to_string()
                 .contains("bounds evaluation failed")
         );
+    }
+
+    #[test]
+    fn return_field_affects_equality_but_not_hash() {
+        let nullable = default_bounds_expr(DataType::Int32).with_nullable(true);
+        let non_nullable = default_bounds_expr(DataType::Int32).with_nullable(false);
+
+        assert_ne!(nullable, non_nullable);
+        let hasher = RandomState::new();
+        assert_eq!(hasher.hash_one(&nullable), hasher.hash_one(&non_nullable));
     }
 
     #[test]
